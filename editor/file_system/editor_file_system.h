@@ -358,6 +358,13 @@ class EditorFileSystem : public Node {
 
 	void _reimport_thread(uint32_t p_index, ImportThreadData *p_import_data);
 
+	struct SceneGroupsLoadData {
+		const String *paths;
+		HashSet<StringName> *results;
+	};
+
+	void _scene_groups_load_thread(uint32_t p_index, SceneGroupsLoadData *p_data);
+
 	static ResourceUID::ID _resource_saver_get_resource_id_for_path(const String &p_path, bool p_generate);
 
 	bool _scan_extensions();

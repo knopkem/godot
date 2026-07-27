@@ -2336,6 +2336,10 @@ void EditorFileSystem::_queue_update_script_class(const String &p_path, const Sc
 	update_script_paths_documentation.insert(p_path);
 }
 
+void EditorFileSystem::_scene_groups_load_thread(uint32_t p_index, SceneGroupsLoadData *p_data) {
+	p_data->results[p_index] = PackedScene::get_scene_groups(p_data->paths[p_index]);
+}
+
 void EditorFileSystem::_update_scene_groups() {
 	if (update_scene_paths.is_empty()) {
 		return;
@@ -2345,33 +2349,70 @@ void EditorFileSystem::_update_scene_groups() {
 	if (update_scene_paths.size() > 20) {
 		ep = memnew(EditorProgress("update_scene_groups", TTR("Updating Scene Groups"), update_scene_paths.size()));
 	}
-	int step_count = 0;
 
+	Vector<String> paths;
 	{
 		MutexLock update_scene_lock(update_scene_mutex);
 		for (const String &path : update_scene_paths) {
-			ProjectSettings::get_singleton()->remove_scene_groups_cache(path);
+			paths.push_back(path);
+		}
+		update_scene_paths.clear();
+	}
 
-			int index = -1;
-			EditorFileSystemDirectory *efd = find_file(path, &index);
+	// Load scenes and read their groups, in parallel when there are many.
+	// Applying the results must happen on this (main) thread.
+	Vector<HashSet<StringName>> results;
+	results.resize(paths.size());
 
-			if (!efd || index < 0) {
-				// The file was removed.
-				continue;
+	int step_count = 0;
+	if (paths.size() > 4 && WorkerThreadPool::get_singleton()->get_thread_index() == -1) {
+		SceneGroupsLoadData load_data;
+		load_data.paths = paths.ptr();
+		load_data.results = results.ptrw();
+		WorkerThreadPool::GroupID group_task = WorkerThreadPool::get_singleton()->add_template_group_task(this, &EditorFileSystem::_scene_groups_load_thread, &load_data, paths.size(), -1, false, SNAME("Update Scene Groups"));
+		while (true) {
+			uint32_t processed = WorkerThreadPool::get_singleton()->get_group_processed_element_count(group_task);
+			for (; step_count < (int)processed; step_count++) {
+				if (ep) {
+					ep->step(paths[step_count].get_file(), step_count, false);
+				}
 			}
-
-			const HashSet<StringName> scene_groups = PackedScene::get_scene_groups(path);
-			if (!scene_groups.is_empty()) {
-				ProjectSettings::get_singleton()->add_scene_groups_cache(path, scene_groups);
+			if (step_count == paths.size()) {
+				break;
 			}
-
+			// Service synchronous rendering server calls made by worker threads.
+			RenderingServer::get_singleton()->sync();
+			OS::get_singleton()->delay_usec(1000);
+		}
+		WorkerThreadPool::get_singleton()->wait_for_group_task_completion(group_task);
+	} else {
+		for (int i = 0; i < paths.size(); i++) {
+			results.write[i] = PackedScene::get_scene_groups(paths[i]);
 			if (ep) {
-				ep->step(efd->files[index]->file, step_count++, false);
+				ep->step(paths[i].get_file(), step_count++, false);
 			}
 		}
+	}
 
+	for (int i = 0; i < paths.size(); i++) {
+		const String &path = paths[i];
+		ProjectSettings::get_singleton()->remove_scene_groups_cache(path);
+
+		int index = -1;
+		EditorFileSystemDirectory *efd = find_file(path, &index);
+
+		if (!efd || index < 0) {
+			// The file was removed.
+			continue;
+		}
+
+		if (!results[i].is_empty()) {
+			ProjectSettings::get_singleton()->add_scene_groups_cache(path, results[i]);
+		}
+	}
+
+	if (ep) {
 		memdelete(ep);
-		update_scene_paths.clear();
 	}
 
 	ProjectSettings::get_singleton()->save_scene_groups_cache();
@@ -3289,6 +3330,7 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 	Vector<ImportFile> reimport_files;
 
 	HashSet<String> groups_to_reimport;
+	HashSet<String> files_to_reimport;
 
 	for (int i = 0; i < p_files.size(); i++) {
 		ep->step(TTR("Preparing files to reimport..."), i, false);
@@ -3313,8 +3355,13 @@ void EditorFileSystem::reimport_files(const Vector<String> &p_files) {
 		} else if (!group_file.is_empty()) {
 			// It's a group file, add group to import and skip this file.
 			groups_to_reimport.insert(group_file);
+		} else if (files_to_reimport.has(file)) {
+			// Already queued for reimport (e.g. as a dependency of another file), skip the duplicate.
+			// Importing the same file twice concurrently would waste time and can corrupt the output.
+			continue;
 		} else {
 			// It's a regular file.
+			files_to_reimport.insert(file);
 			ImportFile ifile;
 			ifile.path = file;
 			ResourceFormatImporter::get_singleton()->get_import_order_threads_and_importer(file, ifile.order, ifile.threaded, ifile.importer);
